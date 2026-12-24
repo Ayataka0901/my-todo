@@ -24,20 +24,22 @@
             color: var(--text-main); 
         }
 
-        /* 認証画面 */
-        #auth-overlay { 
-            position: fixed; top:0; left:0; width:100%; height:100%; 
-            background: #fff; display: flex; flex-direction: column; 
-            justify-content: center; align-items: center; z-index: 1000; 
+        /* ログイン画面 (ToDo と Memo で共通) */
+        #auth-overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #fff; display: flex; flex-direction: column;
+            justify-content: center; align-items: center; z-index: 1000;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         }
-        #auth-overlay input[type="password"] { 
-            padding: 12px; border-radius: 8px; border: 1px solid #ccc; 
-            width: 220px; margin-bottom: 15px; font-size: 16px;
+        #auth-overlay h2 { margin: 0 0 24px; }
+        .login-btn {
+            width: 240px; padding: 12px 24px; font-size: 16px;
+            background: var(--accent); color: white; border: none;
+            border-radius: 8px; cursor: pointer; font-weight: bold;
         }
-        .login-btn { 
-            padding: 10px 24px; background: var(--accent); color: white; 
-            border: none; border-radius: 8px; cursor: pointer; font-weight: bold;
-        }
+        .login-btn:disabled { opacity: 0.5; cursor: default; }
+        #auth-message { margin-top: 15px; min-height: 1.4em; color: #ff3b30; font-size: 0.9em; text-align: center; max-width: 320px; }
+        .logout-btn { background: none; border: 1px solid #ccc; border-radius: 6px; color: #666; font-size: 0.75em; padding: 3px 10px; cursor: pointer; }
 
         /* メインレイアウト */
         #main-content { display: none; max-width: 1000px; margin: 0 auto; }
@@ -82,12 +84,15 @@
 
     <div id="auth-overlay">
         <h2>Research ToDo Pro</h2>
-        <input type="password" id="pass-input" placeholder="Password">
-        <button class="login-btn" onclick="checkPass()">Login</button>
+        <button class="login-btn" id="login-btn" onclick="login()" disabled>確認中...</button>
+        <div id="auth-message"></div>
     </div>
 
     <div id="main-content">
-        <h1>Research Tasks</h1>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <h1>Research Tasks</h1>
+            <button class="logout-btn" onclick="logout()">ログアウト</button>
+        </div>
         
         <div class="input-group">
             <input type="text" id="new-task-title" placeholder="タスク内容" style="flex:3">
@@ -139,7 +144,8 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-        import { getFirestore, doc, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyDjnlxV-O5KXmTPlNRmyYIngygjyjvWSEY",
@@ -151,6 +157,7 @@
         };
         const app = initializeApp(firebaseConfig);
         const db = getFirestore(app);
+        const auth = getAuth(app);
         const userDocId = "my-research-tasks";
 
         // ---- 表示用の補助関数 ----
@@ -177,19 +184,68 @@
         window.currentDateFilter = "";
         window.activeLabels = [];
 
-        window.checkPass = function() {
-            if (document.getElementById('pass-input').value === "lab123") { 
-                document.getElementById('auth-overlay').style.display = 'none';
-                document.getElementById('main-content').style.display = 'block';
-                loadData();
-            } else { alert("パスワードが違います"); }
-        };
+        // ====== ログイン (Googleアカウント) ======
+        // 実際の保護は Firebase のセキュリティルールで行う。
+        // ルールで許可したアカウント以外は、ログインしてもデータを読み書きできない。
+        let unsubscribe = null;
+        let pendingRemote = null;
 
-        async function loadData() {
+        window.login = async function() {
+            const msg = document.getElementById('auth-message');
+            msg.innerText = "";
             try {
-                const docSnap = await getDoc(doc(db, "todo_lists", userDocId));
-                if (docSnap.exists()) { window.tasks = docSnap.data().tasks || []; render(false); }
-            } catch (e) { console.error(e); }
+                await signInWithPopup(auth, new GoogleAuthProvider());
+            } catch (e) {
+                if (e.code !== 'auth/popup-closed-by-user' && e.code !== 'auth/cancelled-popup-request') {
+                    msg.innerText = "ログインできませんでした (" + e.code + ")";
+                }
+            }
+        };
+        window.logout = function() { signOut(auth); };
+
+        function showLogin(message) {
+            document.getElementById('auth-overlay').style.display = 'flex';
+            document.getElementById('main-content').style.display = 'none';
+            const btn = document.getElementById('login-btn');
+            btn.disabled = false; btn.innerText = "Googleでログイン";
+            document.getElementById('auth-message').innerText = message || "";
+        }
+
+        // 入力中に他の端末の変更で画面を描き直すと入力が消えるので、入力欄から離れるまで待つ
+        function isEditing() {
+            const el = document.activeElement;
+            return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && document.getElementById('main-content').contains(el);
+        }
+        document.addEventListener('focusout', () => {
+            setTimeout(() => {
+                if (pendingRemote && !isEditing()) { const d = pendingRemote; pendingRemote = null; applyRemote(d); }
+            }, 0);
+        });
+
+        onAuthStateChanged(auth, user => {
+            if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+            if (!user) { showLogin(); return; }
+            document.getElementById('auth-overlay').style.display = 'none';
+            document.getElementById('main-content').style.display = 'block';
+            unsubscribe = onSnapshot(doc(db, "todo_lists", userDocId), snap => {
+                if (snap.metadata.hasPendingWrites) return; // 自分の保存の反映は不要
+                const data = snap.exists() ? snap.data() : null;
+                if (isEditing()) { pendingRemote = data; return; }
+                applyRemote(data);
+            }, err => {
+                console.error(err);
+                const message = err.code === 'permission-denied'
+                    ? "このアカウント (" + user.email + ") には閲覧の権限がありません。"
+                    : "読み込みに失敗しました (" + err.code + ")";
+                signOut(auth).then(() => showLogin(message));
+            });
+        });
+
+        // 他の端末での変更をすぐ受け取る。
+        // 以前は開いたときに一度読むだけだったため、古い画面のまま保存すると他の端末の変更を消していた。
+        function applyRemote(data) {
+            window.tasks = data.tasks || [];
+            render(false);
         }
 
         window.saveToCloud = async function() {
