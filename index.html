@@ -72,6 +72,10 @@
         .memo-content-display { cursor: pointer; min-height: 1.2em; white-space: pre-wrap; color: #555; }
         .memo-edit { width: 100%; box-sizing: border-box; font-family: monospace; padding: 8px; margin-top: 5px; border: 1px solid var(--accent); border-radius: 4px; }
         
+        .status-badge { font-size: 0.75em; font-weight: bold; color: #999; }
+        .status-saved { color: #34c759; }
+        .status-syncing { color: #ff9500; }
+        .status-error { color: #ff3b30; }
         .label-remove { margin-left: 4px; color: #999; cursor: pointer; }
         .label-remove:hover { color: #ff3b30; }
         .label-chip { background: #e5e5ea; color: #333; border-radius: 10px; padding: 2px 8px; font-size: 0.75em; margin-right: 4px; display: inline-block; font-weight: 500; }
@@ -91,7 +95,10 @@
     <div id="main-content">
         <div style="display:flex; justify-content:space-between; align-items:center;">
             <h1>Research Tasks</h1>
-            <button class="logout-btn" onclick="logout()">ログアウト</button>
+            <span>
+                <span id="sync-status" class="status-badge">初期化中...</span>
+                <button class="logout-btn" onclick="logout()" style="margin-left:10px;">ログアウト</button>
+            </span>
         </div>
         
         <div class="input-group">
@@ -243,13 +250,40 @@
 
         // 他の端末での変更をすぐ受け取る。
         // 以前は開いたときに一度読むだけだったため、古い画面のまま保存すると他の端末の変更を消していた。
+        function setStatus(text, cls) {
+            const el = document.getElementById('sync-status');
+            el.innerText = text; el.className = "status-badge " + cls;
+        }
         function applyRemote(data) {
-            window.tasks = data.tasks || [];
+            window.tasks = (data && data.tasks) || [];
             render(false);
+            setStatus("同期完了", "status-saved");
         }
 
+        let saveTimeout = null;
         window.saveToCloud = async function() {
-            try { await setDoc(doc(db, "todo_lists", userDocId), { tasks: window.tasks, updatedAt: new Date() }); } catch (e) { }
+            clearTimeout(saveTimeout); saveTimeout = null;
+            setStatus("保存中...", "status-syncing");
+            try {
+                await setDoc(doc(db, "todo_lists", userDocId), { tasks: window.tasks, updatedAt: new Date() });
+                setStatus("保存済み", "status-saved");
+            } catch (e) {
+                console.error(e);
+                setStatus("同期エラー", "status-error");
+            }
+        };
+        // メモは入力するそばから、1秒止まったら自動で保存する (Memo ページと同じ動き)
+        window.memoInput = function(id, val) {
+            const t = window.tasks.find(t => t.id === id);
+            if (!t) return;
+            t.memo = val;
+            setStatus("編集中...", "status-syncing");
+            clearTimeout(saveTimeout);
+            saveTimeout = setTimeout(window.saveToCloud, 1000);
+        };
+        window.memoBlur = function() {
+            if (saveTimeout) window.saveToCloud();
+            render(false);
         };
 
         function getDayOfWeek(dateStr) {
@@ -293,7 +327,6 @@
         window.clearDateTime = function(id) { const t = window.tasks.find(t => t.id === id); if(t){ t.date = ""; t.time = ""; t.timeEnd = ""; t.isBacklog = true; render(); } };
         
         window.toggleMemoView = function(id) { const t = window.tasks.find(t => t.id === id); if(t){ t.showMemo = !t.showMemo; render(); } };
-        window.saveMemo = function(id, val) { const t = window.tasks.find(t => t.id === id); if(t){ t.memo = val; render(); } };
 
         window.archiveTask = function(id) { const t = window.tasks.find(t => t.id === id); if(t){ t.isArchived = true; render(); } };
         window.unarchiveTask = function(id) { const t = window.tasks.find(t => t.id === id); if(t){ t.isArchived = false; render(); } };
@@ -416,9 +449,8 @@
                             <button style="background:none;color:var(--accent);border:none;font-size:0.8em;cursor:pointer;text-decoration:underline;padding:0;margin-top:8px;" onclick="toggleMemoView(${task.id})">${task.memo ? '📝 メモを表示中' : '+ メモを追加'}</button>
                             
                             <div class="memo-area" style="display:${task.showMemo?'block':'none'}">
-                                <div class="memo-content-display" onclick="this.style.display='none';this.nextElementSibling.style.display='block';this.nextElementSibling.nextElementSibling.style.display='block'">${task.memo ? fmt(task.memo) : 'メモを入力...'}</div>
-                                <textarea class="memo-edit" style="display:none" rows="3">${esc(task.memo)}</textarea>
-                                <button style="display:none; margin-top:5px; font-size:0.8em; background:var(--accent); color:white; border:none; padding:4px 10px; border-radius:4px; cursor:pointer;" onclick="saveMemo(${task.id},this.previousElementSibling.value)">メモを保存</button>
+                                <div class="memo-content-display" onclick="this.style.display='none';this.nextElementSibling.style.display='block';this.nextElementSibling.focus()">${task.memo ? fmt(task.memo) : 'メモを入力...'}</div>
+                                <textarea class="memo-edit" style="display:none" rows="3" placeholder="入力すると自動で保存されます" oninput="memoInput(${task.id},this.value)" onblur="memoBlur()">${esc(task.memo)}</textarea>
                             </div>
                         </div>
                         <div style="display:flex; align-items:center; gap:5px;">
