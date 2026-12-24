@@ -70,6 +70,8 @@
         .memo-content-display { cursor: pointer; min-height: 1.2em; white-space: pre-wrap; color: #555; }
         .memo-edit { width: 100%; box-sizing: border-box; font-family: monospace; padding: 8px; margin-top: 5px; border: 1px solid var(--accent); border-radius: 4px; }
         
+        .label-remove { margin-left: 4px; color: #999; cursor: pointer; }
+        .label-remove:hover { color: #ff3b30; }
         .label-chip { background: #e5e5ea; color: #333; border-radius: 10px; padding: 2px 8px; font-size: 0.75em; margin-right: 4px; display: inline-block; font-weight: 500; }
         .filter-bar { display: flex; flex-direction: column; gap: 12px; margin-bottom: 20px; padding: 15px; background: #fff; border-radius: 12px; }
         .filter-btn { background: #f0f0f0; border: 1px solid #ddd; padding: 4px 12px; border-radius: 15px; font-size: 0.8em; cursor: pointer; transition: 0.2s; }
@@ -102,8 +104,8 @@
             <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                 <span style="font-size:0.8em; font-weight:bold; color:#666;">📅 日付:</span>
                 <input type="date" id="filter-date" onchange="setDateFilter(this.value)">
-                <button class="filter-btn" onclick="setTodayFilter()">今日</button>
-                <button class="filter-btn" onclick="setDateFilter('')">全表示</button>
+                <button class="filter-btn" id="filter-today-btn" onclick="setTodayFilter()">今日</button>
+                <button class="filter-btn active" id="filter-all-btn" onclick="setDateFilter('')">全表示</button>
             </div>
             <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                 <span style="font-size:0.8em; font-weight:bold; color:#666;">🏷️ ラベル:</span>
@@ -151,6 +153,26 @@
         const db = getFirestore(app);
         const userDocId = "my-research-tasks";
 
+        // ---- 表示用の補助関数 ----
+        // HTMLとして解釈されないように記号を置き換える
+        function esc(str) {
+            return String(str ?? "").replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+        // $...$ の部分だけ KaTeX で数式にし、残りは記号を置き換えて表示する
+        function fmt(str) {
+            return String(str ?? "").split(/(\$[^$]*\$)/).map(part => {
+                if (part.length > 2 && part.startsWith('$') && part.endsWith('$') && window.katex) {
+                    return katex.renderToString(part.slice(1, -1), { throwOnError: false });
+                }
+                return esc(part);
+            }).join('');
+        }
+        // 端末の時刻帯での今日の日付 (YYYY-MM-DD)
+        function localToday() {
+            const d = new Date();
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        }
+
         window.tasks = [];
         window.currentDateFilter = "";
         window.activeLabels = [];
@@ -177,7 +199,8 @@
         function getDayOfWeek(dateStr) {
             if (!dateStr) return "";
             const days = ['日', '月', '火', '水', '木', '金', '土'];
-            const date = new Date(dateStr);
+            const [y, m, d] = dateStr.split('-').map(Number);
+            const date = new Date(y, m - 1, d);
             return isNaN(date.getTime()) ? "" : `(${days[date.getDay()]})`;
         }
 
@@ -202,7 +225,15 @@
         window.updateDate = function(id, val) { const t = window.tasks.find(t => t.id === id); if(t){ t.date = val; t.isBacklog = (val === ""); render(); } };
         window.updateTime = function(id, val) { const t = window.tasks.find(t => t.id === id); if(t){ t.time = val; render(); } };
         window.updateTimeEnd = function(id, val) { const t = window.tasks.find(t => t.id === id); if(t){ t.timeEnd = val; render(); } };
-        window.updateLabels = function(id, str) { const t = window.tasks.find(t => t.id === id); if(t){ t.labels = str.split(',').map(l => l.trim()).filter(l => l); render(); } };
+        window.addLabels = function(id, str) {
+            const t = window.tasks.find(t => t.id === id);
+            const add = str.split(',').map(l => l.trim()).filter(l => l);
+            if (t && add.length) { t.labels = [...new Set([...(t.labels || []), ...add])]; render(); }
+        };
+        window.removeLabel = function(id, idx) {
+            const t = window.tasks.find(t => t.id === id);
+            if (t) { t.labels.splice(idx, 1); render(); }
+        };
         window.clearDateTime = function(id) { const t = window.tasks.find(t => t.id === id); if(t){ t.date = ""; t.time = ""; t.timeEnd = ""; t.isBacklog = true; render(); } };
         
         window.toggleMemoView = function(id) { const t = window.tasks.find(t => t.id === id); if(t){ t.showMemo = !t.showMemo; render(); } };
@@ -240,7 +271,9 @@
             if(t){ t.subtasks = t.subtasks.filter(s => s.id !== subId); render(); }
         };
 
-        window.toggleLabelFilter = function(label) {
+        window.allLabels = [];
+        window.toggleLabelFilter = function(i) {
+            const label = window.allLabels[i];
             const idx = window.activeLabels.indexOf(label);
             if(idx > -1) window.activeLabels.splice(idx, 1);
             else window.activeLabels.push(label);
@@ -252,22 +285,31 @@
             [schedDiv, backDiv, archDiv].forEach(d => d.innerHTML = "");
 
             // ラベルフィルターボタンの生成
-            const allLabels = [...new Set(window.tasks.flatMap(t => t.labels || []))];
-            labelFilt.innerHTML = allLabels.map(l => `
-                <button class="filter-btn ${window.activeLabels.includes(l)?'active':''}" onclick="toggleLabelFilter('${l}')">${l}</button>
+            window.allLabels = [...new Set(window.tasks.flatMap(t => t.labels || []))];
+            window.activeLabels = window.activeLabels.filter(l => window.allLabels.includes(l));
+            labelFilt.innerHTML = window.allLabels.map((l, i) => `
+                <button class="filter-btn ${window.activeLabels.includes(l)?'active':''}" onclick="toggleLabelFilter(${i})">${esc(l)}</button>
             `).join('');
 
+            // 日付フィルターのボタンの点灯
+            document.getElementById('filter-today-btn').classList.toggle('active', window.currentDateFilter !== "" && window.currentDateFilter === localToday());
+            document.getElementById('filter-all-btn').classList.toggle('active', window.currentDateFilter === "");
+            document.getElementById('filter-date').value = window.currentDateFilter;
+
             // ソート: 日付 -> 時間
-            window.tasks.sort((a, b) => {
-                if (a.date !== b.date) return (a.date || "9999") > (b.date || "9999") ? 1 : -1;
-                return (a.time || "99:99") > (b.time || "99:99") ? 1 : -1;
-            });
+            // 同じ値どうしは 0 を返し、最後に作成順(id)で並べる。
+            // 以前は同じ値でも 1 を返していたため、Safari で再描画のたびに順番が入れ替わっていた。
+            const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+            window.tasks.sort((a, b) =>
+                cmp(a.date || "9999", b.date || "9999") ||
+                cmp(a.time || "99:99", b.time || "99:99") ||
+                cmp(a.id, b.id));
 
             window.tasks.forEach(task => {
                 // アーカイブ
                 if (task.isArchived) {
                     archDiv.innerHTML += `<div class="archive-item">
-                        <span>✓ ${task.title} <small>(${task.date||'保留'} ${task.time||''})</small></span>
+                        <span>✓ ${fmt(task.title)} <small>(${esc(task.date||'保留')} ${esc(task.time||'')})</small></span>
                         <div>
                             <button onclick="unarchiveTask(${task.id})" style="border:none;background:none;color:blue;cursor:pointer;margin-right:10px;">↩️ 戻す</button>
                             <button onclick="deleteTask(${task.id})" style="border:none;background:none;color:red;cursor:pointer;">🗑️ 削除</button>
@@ -278,7 +320,7 @@
 
                 // フィルタリング
                 if (window.currentDateFilter && !task.isBacklog && task.date !== window.currentDateFilter) return;
-                if (window.activeLabels.length > 0 && !window.activeLabels.some(al => (task.labels||[]).includes(al))) return;
+                if (window.activeLabels.length > 0 && !window.activeLabels.every(al => (task.labels||[]).includes(al))) return;
 
                 const day = getDayOfWeek(task.date);
                 const item = document.createElement('div');
@@ -287,18 +329,18 @@
                     <div class="todo-main">
                         <input type="checkbox" ${task.done ? 'checked' : ''} onchange="toggleTask(${task.id})">
                         <div style="flex:1;">
-                            <div class="task-text-display" onclick="this.style.display='none';this.nextElementSibling.style.display='block';this.nextElementSibling.focus();">${task.title}</div>
-                            <input type="text" class="task-title-edit" value="${task.title.replace(/"/g,'&quot;')}" style="display:none;width:95%;" onblur="updateTitle(${task.id},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
+                            <div class="task-text-display" onclick="this.style.display='none';this.nextElementSibling.style.display='block';this.nextElementSibling.focus();">${fmt(task.title)}</div>
+                            <input type="text" class="task-title-edit" value="${esc(task.title)}" style="display:none;width:95%;" onblur="updateTitle(${task.id},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
                             
                             <div style="margin-top:4px;display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-                                <input type="date" class="date-edit" value="${task.date}" onblur="updateDate(${task.id},this.value)">
+                                <input type="date" class="date-edit" value="${esc(task.date)}" onblur="updateDate(${task.id},this.value)">
                                 <span style="font-size:0.8em;color:#666;">${day}</span>
-                                <input type="time" class="time-edit" value="${task.time||''}" onblur="updateTime(${task.id},this.value)">
+                                <input type="time" class="time-edit" value="${esc(task.time||'')}" onblur="updateTime(${task.id},this.value)">
                                 <span>〜</span>
-                                <input type="time" class="time-edit" value="${task.timeEnd||''}" onblur="updateTimeEnd(${task.id},this.value)">
+                                <input type="time" class="time-edit" value="${esc(task.timeEnd||'')}" onblur="updateTimeEnd(${task.id},this.value)">
                                 ${!task.isBacklog ? `<button onclick="clearDateTime(${task.id})" style="color:red;border:none;background:none;cursor:pointer;font-size:12px;padding:0 5px;" title="保留に戻す">✖</button>` : ''}
-                                ${(task.labels||[]).map(l => `<span class="label-chip">${l}</span>`).join('')}
-                                <input type="text" class="label-edit" placeholder="+" style="width:30px;" onblur="updateLabels(${task.id},this.value)">
+                                ${(task.labels||[]).map((l, i) => `<span class="label-chip">${esc(l)}<span class="label-remove" title="ラベルを外す" onclick="removeLabel(${task.id},${i})">×</span></span>`).join('')}
+                                <input type="text" class="label-edit" placeholder="+" style="width:30px;" onblur="addLabels(${task.id},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
                             </div>
 
                             <div class="subtasks-area">
@@ -306,8 +348,8 @@
                                     <div class="subtask-item">
                                         <input type="checkbox" ${st.done?'checked':''} onchange="toggleSubtask(${task.id},${st.id})">
                                         <div class="subtask-text-wrapper">
-                                            <span class="subtask-text-display" style="${st.done?'text-decoration:line-through;color:#888;':''}" onclick="this.style.display='none';this.nextElementSibling.style.display='inline-block';this.nextElementSibling.focus();">${st.text}</span>
-                                            <input type="text" class="subtask-edit" value="${st.text.replace(/"/g,'&quot;')}" style="display:none;width:100%;font-size:0.9em;" onblur="updateSubtaskText(${task.id},${st.id},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
+                                            <span class="subtask-text-display" style="${st.done?'text-decoration:line-through;color:#888;':''}" onclick="this.style.display='none';this.nextElementSibling.style.display='inline-block';this.nextElementSibling.focus();">${fmt(st.text)}</span>
+                                            <input type="text" class="subtask-edit" value="${esc(st.text)}" style="display:none;width:100%;font-size:0.9em;" onblur="updateSubtaskText(${task.id},${st.id},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
                                         </div>
                                         <button onclick="deleteSubtask(${task.id},${st.id})" style="border:none;background:none;color:#ccc;cursor:pointer;">&times;</button>
                                     </div>
@@ -318,8 +360,8 @@
                             <button style="background:none;color:var(--accent);border:none;font-size:0.8em;cursor:pointer;text-decoration:underline;padding:0;margin-top:8px;" onclick="toggleMemoView(${task.id})">${task.memo ? '📝 メモを表示中' : '+ メモを追加'}</button>
                             
                             <div class="memo-area" style="display:${task.showMemo?'block':'none'}">
-                                <div class="memo-content-display" onclick="this.style.display='none';this.nextElementSibling.style.display='block';this.nextElementSibling.nextElementSibling.style.display='block'">${task.memo||'メモを入力...'}</div>
-                                <textarea class="memo-edit" style="display:none" rows="3">${task.memo}</textarea>
+                                <div class="memo-content-display" onclick="this.style.display='none';this.nextElementSibling.style.display='block';this.nextElementSibling.nextElementSibling.style.display='block'">${task.memo ? fmt(task.memo) : 'メモを入力...'}</div>
+                                <textarea class="memo-edit" style="display:none" rows="3">${esc(task.memo)}</textarea>
                                 <button style="display:none; margin-top:5px; font-size:0.8em; background:var(--accent); color:white; border:none; padding:4px 10px; border-radius:4px; cursor:pointer;" onclick="saveMemo(${task.id},this.previousElementSibling.value)">メモを保存</button>
                             </div>
                         </div>
@@ -332,17 +374,13 @@
                 task.isBacklog ? backDiv.appendChild(item) : schedDiv.appendChild(item);
             });
 
-            document.querySelectorAll('.task-text-display, .subtask-text-display, .memo-content-display').forEach(el => {
-                el.innerHTML = el.innerHTML.replace(/\$(.*?)\$/g, (m, f) => katex.renderToString(f, { throwOnError: false }));
-            });
             if (shouldSave) window.saveToCloud();
         };
 
         window.setDateFilter = function(v) { window.currentDateFilter = v; render(false); };
-        window.setTodayFilter = function() { window.setDateFilter(new Date().toISOString().split('T')[0]); };
+        window.setTodayFilter = function() { window.setDateFilter(localToday()); };
         window.toggleArchive = function() { const el = document.getElementById('archive-wrap'); el.style.display = (el.style.display==='none')?'block':'none'; };
 
-        loadData();
     </script>
 </body>
 </html>
